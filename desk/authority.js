@@ -64,6 +64,59 @@ export class Authority {
     return this.db.all('SELECT * FROM peers ORDER BY institution').map((row) => this.describePeer(row));
   }
 
+  addTrustee(card, now) {
+    validateCard(card);
+    ensure(card.institution !== this.institution, 'ROUTE', '不能将本机构登记为受托机构');
+    ensure(!this.peerRow(card.institution), 'ROUTE', '接诊或送诊对端不能同时作为受托机构');
+    const existing = this.trusteeRow(card.institution);
+    if (existing) {
+      ensure(existing.card === json(card), 'TRUSTEE_CONFLICT', '该受托机构的公钥已登记');
+      return event(card.institution, this.describeTrustee(existing));
+    }
+    const reuse = this.db.all('SELECT card FROM peers')
+      .concat(this.db.all('SELECT card FROM trustees')).some(({ card: saved }) => {
+        const other = parse(saved);
+        return other.signPublic === card.signPublic || other.boxPublic === card.boxPublic;
+      });
+    ensure(!reuse, 'TRUSTEE_CONFLICT', '另一机构已使用该公钥');
+    this.db.run('INSERT INTO trustees(institution,card,created) VALUES (?,?,?)', card.institution, json(card), now);
+    return event(card.institution, this.describeTrustee(this.trusteeRow(card.institution)));
+  }
+
+  trusteeRow(institution) {
+    return this.db.one('SELECT * FROM trustees WHERE institution=?', id(institution));
+  }
+
+  describeTrustee(row) {
+    return {
+      institution: row.institution,
+      fingerprint: hash(parse(row.card)),
+      registered: row.created,
+      disabled: row.disabled,
+      reason: row.reason,
+    };
+  }
+
+  trustee(institution, active = true) {
+    const row = this.trusteeRow(institution);
+    ensure(row, 'UNKNOWN_TRUSTEE', '受托机构未登记');
+    ensure(!active || row.disabled === null, 'TRUSTEE_DISABLED', '受托机构已停用');
+    return parse(row.card);
+  }
+
+  disableTrustee(input, now) {
+    shape(input, ['institution', 'reason']);
+    text(input.reason, 300);
+    this.trusteeRow(input.institution) ?? ensure(false, 'UNKNOWN_TRUSTEE', '受托机构未登记');
+    this.db.run('UPDATE trustees SET disabled=?,reason=? WHERE institution=?',
+      now, input.reason, input.institution);
+    return this.describeTrustee(this.trusteeRow(input.institution));
+  }
+
+  listTrustees() {
+    return this.db.all('SELECT * FROM trustees ORDER BY institution').map((row) => this.describeTrustee(row));
+  }
+
   addGrant(input, now) {
     shape(input, ['id', 'direction', 'peer', 'referral', 'subject', 'purpose', 'starts', 'ends', 'allowance']);
     const grant = id(input.id);
@@ -98,6 +151,12 @@ export class Authority {
 
   requireGrant(grant, direction) {
     const result = this.grant(grant, direction);
+    ensure(result, 'UNKNOWN_GRANT', '许可不存在');
+    return result;
+  }
+
+  requireGrantById(grant) {
+    const result = this.grant(grant, 'in') ?? this.grant(grant, 'out');
     ensure(result, 'UNKNOWN_GRANT', '许可不存在');
     return result;
   }

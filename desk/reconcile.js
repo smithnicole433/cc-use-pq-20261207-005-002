@@ -1,4 +1,6 @@
-import { checkEnvelope, checkReceipt, ensure, hash, publicCard } from '../exchange/wire.js';
+import {
+  checkCustody, checkEnvelope, checkEntrustment, checkReceipt, ensure, hash, publicCard,
+} from '../exchange/wire.js';
 import { parse } from './database.js';
 
 function integrity(condition, message) {
@@ -55,6 +57,18 @@ function reconcileIncoming(db, authority, identity) {
     integrity(body.message === row.message && body.packetHash === row.packet_hash
       && body.outcome === row.outcome && body.reason === row.reason && body.time === row.last_attempt,
     '收件回执与收件记录不符');
+    if (row.via_relay) {
+      integrity(row.courier !== null && row.entrustment !== null && row.entrust_hash !== null,
+        '经受托抵达的收件缺少转运依据');
+      const entrustment = parse(row.entrustment);
+      const entitlement = checkEntrustment(entrustment, authority.peer(row.peer, false));
+      integrity(entitlement.recipient === identity.institution && entitlement.message === row.message
+        && entitlement.packetHash === row.packet_hash && entitlement.courier === row.courier
+        && hash(entrustment) === row.entrust_hash, '经受托抵达的收件与受托声明不符');
+    } else {
+      integrity(row.courier === null && row.entrustment === null && row.entrust_hash === null,
+        '直达收件不应携带受托转运依据');
+    }
     if (row.outcome === 'DEFERRED') {
       deferred++;
       integrity(row.packet !== null && hash(parse(row.packet)) === row.packet_hash, '待重审密文已丢失或损坏');
@@ -102,11 +116,59 @@ function verifyReportChains(rows, received) {
   return rows.length;
 }
 
+function verifyEntrustments(db, authority, identity) {
+  let entangled = 0;
+  let custodied = 0;
+  let heldRows = 0;
+  for (const row of db.all('SELECT * FROM handovers')) {
+    entangled++;
+    const entrustment = parse(row.entrustment);
+    const body = checkEntrustment(entrustment, publicCard(identity));
+    integrity(body.message === row.message && body.sender === identity.institution
+      && body.recipient === row.recipient && body.courier === row.courier
+      && body.packetHash === row.packet_hash && body.starts === row.starts && body.ends === row.ends
+      && hash(entrustment) === row.entrust_hash, '受托声明与转交记录不符');
+    const outgoing = db.one('SELECT packet,packet_hash FROM outgoing WHERE message=?', row.message);
+    integrity(outgoing && outgoing.packet_hash === row.packet_hash && hash(parse(outgoing.packet)) === row.packet_hash,
+      '受托送件关联的原密文不符');
+    integrity(authority.trusteeRow(row.courier) !== null, '受托机构已从本地登记中消失');
+    if (row.custody !== null) {
+      custodied++;
+      const custody = checkCustody(parse(row.custody), authority.trustee(row.courier, false));
+      integrity(hash(parse(row.custody)) === row.custody_hash
+        && custody.message === row.message && custody.sender === row.sender
+        && custody.recipient === row.recipient && custody.courier === row.courier
+        && custody.packetHash === row.packet_hash && custody.starts === row.starts
+        && custody.ends === row.ends, '保管确认与受托记录不符');
+      integrity(['CUSTODY', 'SUSPENDED', 'DIRECT', 'DELIVERED'].includes(row.phase)
+        || (row.phase === 'ENTRUSTED' && row.updated >= row.created), '保管确认与转交阶段不符');
+    } else {
+      // 无保管确认时只可能是尚未转交、已停用或经恢复直达后送达。
+      integrity(['DIRECT', 'DELIVERED', 'SUSPENDED', 'ENTRUSTED'].includes(row.phase),
+        '缺少保管确认的转交阶段不符');
+    }
+  }
+  for (const row of db.all('SELECT * FROM held')) {
+    heldRows++;
+    const entrustment = parse(row.entrustment);
+    const entitlement = checkEntrustment(entrustment, authority.peer(row.sender, false));
+    const custody = checkCustody(parse(row.custody), publicCard(identity));
+    integrity(row.courier === identity.institution && hash(entrustment) === row.entrust_hash
+      && hash(parse(row.custody)) === row.custody_hash && hash(parse(row.packet)) === row.packet_hash,
+    '受托保管的原件或声明与记录不符');
+    const header = checkEnvelope(parse(row.packet), authority.peer(row.sender, false), row.recipient);
+    integrity(header.message === row.message && entitlement.packetHash === row.packet_hash
+      && entitlement.recipient === row.recipient, '受托保管的原密件路由不符');
+  }
+  return { entangled, custodied, held: heldRows };
+}
+
 export function reconcile(db, authority, identity) {
   return db.read(() => {
     const audit = db.verifyAudit();
     const send = reconcileOutgoing(db, authority, identity);
     const receive = reconcileIncoming(db, authority, identity);
+    const handover = verifyEntrustments(db, authority, identity);
     const issuedVersions = verifyReportChains(db.all('SELECT * FROM reports ORDER BY report,version'), false);
     const receivedVersions = verifyReportChains(db.all('SELECT * FROM received_reports ORDER BY peer,report,version'), true);
     for (const grant of authority.listGrants()) {
@@ -124,6 +186,6 @@ export function reconcile(db, authority, identity) {
         '正式收取关联许可范围不一致');
     }
     integrity(receivedVersions === receive.applied, '正式报告版本与有效收取次数不符');
-    return { audit, send, receive, issuedVersions, receivedVersions };
+    return { audit, send, receive, handover, issuedVersions, receivedVersions };
   });
 }

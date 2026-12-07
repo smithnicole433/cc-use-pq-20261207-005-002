@@ -71,9 +71,57 @@ CREATE TABLE IF NOT EXISTS incoming (
     last_attempt INTEGER NOT NULL,
     expires INTEGER NOT NULL,
     receipt TEXT NOT NULL,
+    via_direct INTEGER NOT NULL DEFAULT 0,
+    via_relay INTEGER NOT NULL DEFAULT 0,
+    courier TEXT,
+    entrustment TEXT,
+    entrust_hash TEXT,
     PRIMARY KEY(peer, message)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS incoming_pending ON incoming(outcome, expires, message);
+CREATE TABLE IF NOT EXISTS trustees (
+    institution TEXT PRIMARY KEY,
+    card TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    disabled INTEGER,
+    reason TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS handovers (
+    message TEXT PRIMARY KEY REFERENCES outgoing(message),
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    courier TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    starts INTEGER NOT NULL,
+    ends INTEGER NOT NULL,
+    entrustment TEXT NOT NULL,
+    entrust_hash TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('ENTRUSTED','CUSTODY','SUSPENDED','DIRECT','DELIVERED')),
+    custody TEXT,
+    custody_hash TEXT,
+    custodian TEXT,
+    custodied_at INTEGER,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS handover_courier ON handovers(courier, phase, ends);
+CREATE TABLE IF NOT EXISTS held (
+    message TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    courier TEXT NOT NULL,
+    packet TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    entrustment TEXT NOT NULL,
+    entrust_hash TEXT NOT NULL,
+    starts INTEGER NOT NULL,
+    ends INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    custody TEXT NOT NULL,
+    custody_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('HELD','HANDED','RETURNED'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS held_state ON held(state, ends);
 CREATE TABLE IF NOT EXISTS received_reports (
     peer TEXT NOT NULL REFERENCES peers(institution),
     report TEXT NOT NULL,
@@ -120,8 +168,22 @@ export class Database {
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'version', '1');
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'institution', institution);
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'fingerprint', fingerprint);
-        ensure(this.one('SELECT value FROM settings WHERE name=?', 'version').value === '1',
-          'VERSION', '数据库版本不兼容');
+        const recorded = this.one('SELECT value FROM settings WHERE name=?', 'version').value;
+        ensure(recorded === '1' || recorded === '2', 'VERSION', '数据库版本不兼容');
+        if (recorded === '1') {
+          for (const [name, type] of [
+            ['via_direct', 'INTEGER NOT NULL DEFAULT 0'],
+            ['via_relay', 'INTEGER NOT NULL DEFAULT 0'],
+            ['courier', 'TEXT'],
+            ['entrustment', 'TEXT'],
+            ['entrust_hash', 'TEXT'],
+          ]) {
+            if (!this.all('PRAGMA table_info(incoming)').some((column) => column.name === name)) {
+              this.sql.exec(`ALTER TABLE incoming ADD COLUMN ${name} ${type}`);
+            }
+          }
+          this.run('UPDATE settings SET value=? WHERE name=?', '2', 'version');
+        }
         ensure(this.one('SELECT value FROM settings WHERE name=?', 'institution').value === institution,
           'ROUTE', '数据库已归属另一机构');
         ensure(this.one('SELECT value FROM settings WHERE name=?', 'fingerprint').value === fingerprint,

@@ -10,8 +10,9 @@ export function pair(t) {
   const directory = mkdtempSync(join(tmpdir(), 'clinical-desk-test-'));
   const lab = newIdentity('lab');
   const hospital = newIdentity('hospital');
+  const relay = newIdentity('relay');
   const unknown = newIdentity('other-hospital');
-  const endpoints = { lab, hospital, unknown };
+  const endpoints = { lab, hospital, relay, unknown };
   const opened = new Set();
   let clock = NOW;
   const open = (endpoint, at = () => clock) => {
@@ -84,4 +85,40 @@ export function prepare(desk, version = 1, overrides = {}) {
 
 export function offer(desk, message) {
   return desk.offer({ message });
+}
+
+export function relayed(env) {
+  const desk = env.open('relay');
+  desk.connect(env.lab.card());
+  desk.connect(env.hospital.card());
+  env.lab.trusteeAdd(desk.card());
+  env.hospital.trusteeAdd(desk.card());
+  return desk;
+}
+
+export function entrust(env, message, overrides = {}) {
+  return env.lab.entrust({
+    message,
+    courier: 'relay',
+    starts: NOW,
+    ends: NOW + 60_000,
+    ...overrides,
+  });
+}
+
+// 办理受托保管前半段：发送方授权、受托方取件并确认保管、发送方登记保管凭据。
+export function handedOver(env, relay, message, overrides = {}) {
+  const entrusted = entrust(env, message, overrides);
+  const packet = offer(env.lab, message).packet;
+  const held = relay.custody({ packet, entrustment: entrusted.entrustment });
+  const courierAck = env.lab.custodyAck({ custody: held.custody });
+  return { entrusted, packet, held, courierAck };
+}
+
+export function accept(env, delivery) {
+  return env.hospital.accept({
+    packet: delivery.packet,
+    entrustment: delivery.entrustment,
+    custody: delivery.custody,
+  });
 }

@@ -20,6 +20,9 @@ function incomingSummary(row) {
     reason: row.reason,
     lastAttempt: row.last_attempt,
     expires: row.expires,
+    via: row.via_relay === 1 ? 'RELAY' : 'DIRECT',
+    courier: row.courier,
+    entrustHash: row.entrust_hash,
   };
 }
 
@@ -75,7 +78,7 @@ export class Intake {
     return result;
   }
 
-  receive(packet, now) {
+  receive(packet, now, origin = null) {
     const header = envelopeRoute(packet);
     ensure(header.to === this.identity.institution, 'ROUTE', '密封件不是寄给本机构');
     const digest = hash(packet);
@@ -98,18 +101,38 @@ export class Intake {
         result = decision('REJECTED', 'HOLD_LIMIT');
       }
     }
+    const relayed = origin !== null;
+    const viaDirect = (previous?.via_direct ?? 0) || (relayed ? 0 : 1);
+    const viaRelay = (previous?.via_relay ?? 0) || (relayed ? 1 : 0);
     if (previous && result.outcome === previous.outcome && result.reason === previous.reason) {
+      if (relayed && previous.via_relay === 0) {
+        this.db.run(`UPDATE incoming SET via_relay=1,via_direct=?,courier=COALESCE(courier,?),
+          entrustment=COALESCE(entrustment,?),entrust_hash=COALESCE(entrust_hash,?)
+          WHERE peer=? AND message=?`, viaDirect, origin.courier, null, origin.entrustHash,
+        header.from, header.message);
+        return event(header.message, { ...incomingSummary(this.incoming(header.from, header.message)),
+          receipt: parse(previous.receipt) }, { digest, replay: true, via: 'RELAY' });
+      }
       return event(header.message, { ...incomingSummary(previous), receipt: parse(previous.receipt) },
         { digest, replay: true });
     }
     const receipt = closeReceipt(packet, result, this.identity, now);
     const retained = result.outcome === 'DEFERRED' ? json(packet) : null;
-    this.db.run(`INSERT INTO incoming VALUES (?,?,?,?,?,?,?,?,?)
+    this.db.run(`INSERT INTO incoming AS i
+      (peer,message,packet_hash,packet,outcome,reason,last_attempt,expires,receipt,
+        via_direct,via_relay,courier,entrustment,entrust_hash)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(peer,message) DO UPDATE SET packet=excluded.packet, outcome=excluded.outcome,
-      reason=excluded.reason,last_attempt=excluded.last_attempt,receipt=excluded.receipt`,
-    header.from, header.message, digest, retained, result.outcome, result.reason, now, header.expires, json(receipt));
+      reason=excluded.reason,last_attempt=excluded.last_attempt,receipt=excluded.receipt,
+      via_direct=excluded.via_direct, via_relay=excluded.via_relay,
+      courier=COALESCE(excluded.courier, i.courier),
+      entrustment=COALESCE(excluded.entrustment, i.entrustment),
+      entrust_hash=COALESCE(excluded.entrust_hash, i.entrust_hash)`,
+    header.from, header.message, digest, retained, result.outcome, result.reason, now, header.expires, json(receipt),
+    viaDirect, viaRelay, relayed ? origin.courier : null,
+    relayed ? json(origin.entrustment) : null, relayed ? origin.entrustHash : null);
     return event(header.message, { ...incomingSummary(this.incoming(header.from, header.message)), receipt },
-      { digest, ...result });
+      { digest, ...result, via: relayed ? 'RELAY' : 'DIRECT' });
   }
 
   retry(input, now) {
@@ -143,6 +166,10 @@ export class Intake {
     shape(input, ['peer', 'message']);
     const row = this.incoming(input.peer, input.message);
     ensure(row, 'UNKNOWN_MESSAGE', '收件不存在');
-    return { ...incomingSummary(row), receipt: parse(row.receipt) };
+    return {
+      ...incomingSummary(row),
+      entrustment: row.entrustment ? parse(row.entrustment) : null,
+      receipt: parse(row.receipt),
+    };
   }
 }

@@ -263,3 +263,67 @@ export function checkReceipt(receipt, sender, receiver) {
   authentic(receiptProtocol, body, receipt.signature, sender.signPublic);
   return body;
 }
+
+const entrustProtocol = 'referral-entrust/1';
+const custodyProtocol = 'referral-custody/1';
+const maximumRelayWindow = 90 * 24 * 3600 * 1000;
+
+function relayWindow(starts, ends) {
+  int(starts);
+  int(ends);
+  ensure(starts < ends && ends - starts <= maximumRelayWindow, 'FORMAT', '受托转交期限无效');
+}
+
+function entrustmentBody(input) {
+  shape(input, ['sender', 'recipient', 'courier', 'message', 'packetHash', 'starts', 'ends']);
+  for (const name of ['sender', 'recipient', 'courier', 'message']) {
+    id(input[name]);
+  }
+  hex(input.packetHash);
+  relayWindow(input.starts, input.ends);
+  ensure(input.sender !== input.recipient && input.sender !== input.courier && input.recipient !== input.courier,
+    'ROUTE', '受托转交参与方须为不同机构');
+  return input;
+}
+
+function custodyBody(input) {
+  shape(input, ['courier', 'sender', 'recipient', 'message', 'packetHash', 'starts', 'ends', 'takenAt']);
+  for (const name of ['courier', 'sender', 'recipient', 'message']) {
+    id(input[name]);
+  }
+  hex(input.packetHash);
+  relayWindow(input.starts, input.ends);
+  int(input.takenAt);
+  ensure(input.takenAt >= input.starts && input.takenAt < input.ends, 'FORMAT', '保管确认时间不在受托期限内');
+  return input;
+}
+
+// 发送方把某一份原密封件的转运职责限定给一位受托机构，声明只含路由、摘要和时间。
+export function closeEntrustment(input, identity) {
+  const body = entrustmentBody({ ...input, sender: identity.institution });
+  return { protocol: entrustProtocol, body, signature: signed(entrustProtocol, body, identity.signPrivate) };
+}
+
+export function checkEntrustment(entrustment, sender) {
+  shape(entrustment, ['protocol', 'body', 'signature']);
+  ensure(entrustment.protocol === entrustProtocol, 'FORMAT', '无法识别受托声明版本');
+  const body = entrustmentBody(entrustment.body);
+  ensure(body.sender === sender.institution, 'ROUTE', '受托声明签发机构不符');
+  authentic(entrustProtocol, body, entrustment.signature, sender.signPublic);
+  return body;
+}
+
+// 受托机构确认持有的是哪一份原密封件，不能替代接诊医院签发的正式回执。
+export function closeCustody(input, identity) {
+  const body = custodyBody({ ...input, courier: identity.institution });
+  return { protocol: custodyProtocol, body, signature: signed(custodyProtocol, body, identity.signPrivate) };
+}
+
+export function checkCustody(custody, courier) {
+  shape(custody, ['protocol', 'body', 'signature']);
+  ensure(custody.protocol === custodyProtocol, 'FORMAT', '无法识别保管确认版本');
+  const body = custodyBody(custody.body);
+  ensure(body.courier === courier.institution, 'ROUTE', '保管确认机构不符');
+  authentic(custodyProtocol, body, custody.signature, courier.signPublic);
+  return body;
+}

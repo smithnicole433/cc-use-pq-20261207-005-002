@@ -1,5 +1,6 @@
 import { Authority } from './authority.js';
 import { Database, event } from './database.js';
+import { Handover } from './handover.js';
 import { Reports } from './reports.js';
 import { Dispatch } from '../exchange/dispatch.js';
 import { Intake } from '../exchange/intake.js';
@@ -16,6 +17,7 @@ export class ExchangeDesk {
     this.reports = new Reports(this.db, identity.institution);
     this.dispatch = new Dispatch(this.db, this.identity, this.authority, this.reports);
     this.intake = new Intake(this.db, this.identity, this.authority, this.reports);
+    this.handover = new Handover(this.db, this.identity, this.authority, this.reports, this.intake);
   }
 
   close() {
@@ -68,8 +70,65 @@ export class ExchangeDesk {
     return this.change('outgoing-offer', (now) => this.dispatch.offer(input.message, now));
   }
 
+  transfer(input) {
+    shape(input, ['message']);
+    return this.db.read(() => this.handover.transfer(input.message, this.clock()));
+  }
+
   receive(packet) {
     return this.change('incoming-receive', (now) => this.intake.receive(packet, now));
+  }
+
+  trusteeAdd(card) {
+    return this.change('trustee-add', (now) => this.authority.addTrustee(card, now));
+  }
+
+  trusteeDisable(input) {
+    return this.change('trustee-disable', (now) => {
+      const trustee = this.authority.disableTrustee(input, now);
+      const stopped = this.handover.suspend(input.institution, now);
+      return event(trustee.institution, { trustee, stopped }, { reason: input.reason, stopped });
+    });
+  }
+
+  trustees() {
+    return this.authority.listTrustees();
+  }
+
+  entrust(input) {
+    return this.change('handover-entrust', (now) => this.handover.entrust(input, now));
+  }
+
+  custody(input) {
+    return this.change('handover-custody', (now) => this.handover.custody(input, now));
+  }
+
+  relay(input) {
+    return this.change('handover-deliver', (now) => this.handover.deliver(input, now));
+  }
+
+  accept(input) {
+    return this.change('incoming-accept-relay', (now) => this.handover.accept(input, now));
+  }
+
+  custodyAck(input) {
+    return this.change('handover-custody-record', (now) => this.handover.recordCustody(input, now));
+  }
+
+  recover(input) {
+    return this.change('handover-recover', (now) => this.handover.recover(input, now));
+  }
+
+  release(input) {
+    return this.change('handover-release', (now) => this.handover.release(input, now));
+  }
+
+  handoverStatus(query) {
+    return this.db.read(() => this.handover.status(query, this.clock()));
+  }
+
+  handovers(query = {}) {
+    return this.handover.list(query);
   }
 
   retry(input) {
@@ -94,7 +153,13 @@ export class ExchangeDesk {
   }
 
   acknowledge(receipt) {
-    return this.change('receipt-record', (now) => this.dispatch.acceptReceipt(receipt, now));
+    return this.change('receipt-record', (now) => {
+      const issuedMessage = id(receipt.body.message);
+      const result = this.dispatch.acceptReceipt(receipt, now);
+      const concluded = this.handover.conclude(issuedMessage, receipt.body.outcome, now);
+      return concluded === null ? result
+        : event(issuedMessage, { ...result.value, handover: concluded }, result.detail);
+    });
   }
 
   peers() {
